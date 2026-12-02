@@ -67,5 +67,6 @@ jobs:
           npm run semantic-release
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          AEM_ADMIN_API_KEY: ${{ secrets.AEM_ADMIN_API_KEY }}
           SLACK_TOKEN: ${{ secrets.SLACK_TOKEN }}
           SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}

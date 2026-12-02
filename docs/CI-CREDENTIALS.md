@@ -4,6 +4,7 @@
 
 - npm publication uses OIDC through a trusted publisher requiring the GitHub `release` environment. `main` needs no npm token; `1.x` is frozen (see below).
 - GitHub API calls (releases, comments) use the job's short-lived `github.token` / `GITHUB_TOKEN`. All git pushes in the release job (`release-*` branches and semantic-release's `vX.Y.Z` tags) use a short-lived token from the private publisher App, minted inside the `release` environment. No `adobe-bot`, PAT or `RELEASE_GITHUB_TOKEN`.
+- AEM Code Sync of the release branches uses this site's AEM admin API key, `AEM_ADMIN_API_KEY` in the `release` environment (see below).
 - Build/test jobs default to read-only repository access. Only publishing jobs request the write permissions needed for tags, GitHub releases and release-branch updates. Metadata helpers retain their explicit, narrower permissions.
 - Stored provider/notification credentials belong in the corresponding protected environment, never a shared publishing credential exposed to branch CI.
 
@@ -39,6 +40,23 @@ App-token pushes of both release branches and tags trigger ordinary `push` workf
 
 To rotate the key: generate a new private key in the App settings, pipe it into both repositories' `release` environment secret, then delete the old key in the App settings.
 
+## AEM admin API key
+
+Every release runs a full AEM Code Sync of the branches it pushed and checks what aem.live serves (`release-sync.mjs`, see [RELEASE-MANIFEST.md](RELEASE-MANIFEST.md)). Code Sync needs an authenticated request, so the `release` environment has the secret `AEM_ADMIN_API_KEY`: an admin API key of the AEM site `adobe/helix-rum-js`.
+
+- Role `develop`, the smallest role Code Sync accepts. `basic_author` is documented with `code:write`, but Code Sync refuses it (403).
+- It is valid for this site only; the helix-rum-enhancer key gets 401 here.
+- Only the **Publish release** step and the delivery canary get it.
+- Keys last at most 365 days. The current key, id `4iEOmDSONnwl-1Z_RnwPQXfG4VOz4ZjETc_Z7kfJ5Tqb`, was created on 2 December 2026 and expires on 2 December 2027.
+- `node release-sync.mjs check` runs in semantic-release's verifyConditions on every push to `main`, before anything is published. It fails the release job when the key is missing, invalid or lacks `develop`, and warns from 30 days before it expires.
+
+To rotate, with an admin login for the site (for example the `x-auth-token` of a signed-in admin.hlx.page session):
+
+1. Create a key and pipe its `value` straight into the secret:
+   `curl -s -X POST https://admin.hlx.page/config/adobe/sites/helix-rum-js/apiKeys.json -H 'content-type: application/json' -H "x-auth-token: $TOKEN" --data '{"description":"adobe/helix-rum-js GitHub environment release: semantic-release Code Sync of release-* branches","roles":["develop"],"expiresIn":31536000}' | jq -er .value | gh secret set AEM_ADMIN_API_KEY --env release --repo adobe/helix-rum-js`
+2. Run **Verify release-branch delivery**; it checks the new key and syncs its canary with it.
+3. Delete the old key: `DELETE https://admin.hlx.page/config/adobe/sites/helix-rum-js/apiKeys/<id>.json`. `GET .../apiKeys.json` lists the ids.
+
 ## Validation
 
 `npm run test-release` loads the release configuration and resolves every plugin without publishing credentials. It also verifies there is no source-commit plugin or obsolete credentialed dry-run script. The tagger-backed packages additionally run local bare-Git tests for ref names, dirty/detached worktrees, missing/unsafe artifacts, atomic failure and stale leases.
@@ -47,7 +65,7 @@ Run the normal lint/browser/Node suites and `actionlint .github/workflows/*` as 
 
 ## Release environment
 
-Allow only reviewed `main`. Keep the npm trusted publisher bound to environment `release` and keep bypass-2FA npm tokens disallowed. No npm secret is required. The only GitHub credential is the publisher App key described above. Existing Slack notification credentials, if used, are a separate environment-scoped integration.
+Allow only reviewed `main`. Keep the npm trusted publisher bound to environment `release` and keep bypass-2FA npm tokens disallowed. No npm secret is required. The only GitHub credential is the publisher App key described above; the only AEM credential is the admin API key `AEM_ADMIN_API_KEY`. Existing Slack notification credentials, if used, are a separate environment-scoped integration.
 
 ### Tagger-backed publication
 
@@ -64,7 +82,7 @@ For the 2.x workflows, `tagger.sh` starts from the checked-out source commit and
 
 After this workflow is merged to main, manually run **Verify release-branch delivery** (`verify-release-auth.yml`). It can run while normal publication is paused, from reviewed main in the release environment.
 
-It writes a unique `release-0-0-0-auth-<run-id>` branch containing a harmless source/run marker, then verifies the bytes delivered by the corresponding `aem.live` URL with bounded retries. It does not publish npm packages, alter stable version aliases or enable any publication switch. It retains the canary branch; deleting it requires a deliberate maintainer action under the no-deletion policy.
+It writes a unique `release-0-0-0-auth-<run-id>` branch containing a harmless source/run marker, runs the release job's full Code Sync of it with `AEM_ADMIN_API_KEY` (after checking the key), then verifies the bytes delivered by the corresponding `aem.live` URL with bounded retries. It does not publish npm packages, alter stable version aliases or enable any publication switch. It retains the canary branch; deleting it requires a deliberate maintainer action under the no-deletion policy.
 
 This workflow exists on the tagger-backed 2.x mainline only.
 
