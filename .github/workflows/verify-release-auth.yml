@@ -13,7 +13,7 @@ jobs:
     permissions:
       contents: read # release-* writes use the publisher App token below
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Mint a release-branch token
         # Short-lived installation token for helix-rum-release-publisher, the only
@@ -29,7 +29,10 @@ jobs:
           token: ${{ steps.publisher.outputs.token }}
           persist-credentials: true
       - name: Push a canary and verify AEM Code Sync delivery
+        env:
+          AEM_ADMIN_API_KEY: ${{ secrets.AEM_ADMIN_API_KEY }}
         run: |
+          node release-sync.mjs check
           version="0.0.0-auth.$GITHUB_RUN_ID"
           branch="release-0-0-0-auth-$GITHUB_RUN_ID"
           probe="test/release-auth-$GITHUB_RUN_ID.json"
@@ -37,6 +40,8 @@ jobs:
           trap 'rm -f "$probe" "$received"' EXIT
           printf '{"source":"%s","run":"%s"}\n' "$GITHUB_SHA" "$GITHUB_RUN_ID" > "$probe"
           ./tagger.sh "$version" "$probe" --push
+          # The release job's full sync, with the release environment's key.
+          node release-sync.mjs sync "$branch"
           owner="${GITHUB_REPOSITORY%/*}"
           repo="${GITHUB_REPOSITORY#*/}"
           url="https://$branch--$repo--$owner.aem.live/$probe"

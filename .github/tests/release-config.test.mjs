@@ -101,3 +101,26 @@ test('releases publish a manifest of every built file', async (t) => {
   assert.ok(github.assets.some((asset) => asset.path === 'release-manifest.json'));
   assert.ok(readFileSync(new URL('.gitignore', root), 'utf8').split('\n').includes('/release-manifest.json'));
 });
+
+test('every release syncs its branches to aem.live and checks what is served', (t) => {
+  if (!existsSync(new URL('tagger.sh', root))) {
+    t.skip('no tagger-backed release-* publication in this repository');
+    return;
+  }
+  /* eslint-disable no-template-curly-in-string -- semantic-release and workflow syntax. */
+  const execs = plugins.filter(([name]) => name === '@semantic-release/exec').map(([, c]) => c);
+  const tagger = execs.findIndex((c) => (c.publishCmd || '').startsWith('./tagger.sh '));
+  const sync = execs.findIndex((c) => c.publishCmd === 'node release-sync.mjs release ${nextRelease.version}');
+  // semantic-release runs the publish step of each plugin in the order listed.
+  assert.ok(tagger >= 0 && sync > tagger, 'release-sync.mjs must run after tagger.sh pushed the branches');
+  assert.equal(execs[sync].verifyConditionsCmd, 'node release-sync.mjs check');
+  const key = 'AEM_ADMIN_API_KEY: ${{ secrets.AEM_ADMIN_API_KEY }}';
+  /* eslint-enable no-template-curly-in-string */
+  const main = readFileSync(new URL('.github/workflows/main.yaml', root), 'utf8');
+  const release = main.slice(main.indexOf('environment: release'));
+  assert.ok(release.slice(release.indexOf('npm run semantic-release')).includes(key), 'the release step gets the key');
+  assert.equal(main.split(key).length, 2, 'only the release step gets the key');
+  const canary = readFileSync(new URL('.github/workflows/verify-release-auth.yml', root), 'utf8');
+  assert.ok(canary.includes(key));
+  assert.ok(canary.indexOf('node release-sync.mjs sync "$branch"') > canary.indexOf('./tagger.sh "$version" "$probe" --push'));
+});

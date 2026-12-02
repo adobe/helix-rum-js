@@ -29,6 +29,20 @@ To check a served file by hand, compare the **decoded** bytes; aem.live always s
 curl -s --compressed https://release-X-Y-Z--helix-rum-js--adobe.aem.live/<path> | openssl dgst -sha384 -binary | base64
 ```
 
+## Code Sync and the served-content check
+
+AEM Code Sync starts a new branch from an existing branch's content and then applies only the pushed commit's changes. On 1 December 2026 that left helix-rum-enhancer's new `release-2-53-1` serving 2.53.0's manifest and form plugin, while `release-2-x` served 2.53.1. The collector only serves files that match the exact branch's manifest, so it would have refused every `^2` enhancer request.
+
+So every release runs `node release-sync.mjs release <version>` in semantic-release's publish step, right after `tagger.sh --push`:
+
+1. Wait for the sync job the push started (up to 30 seconds for it to appear), then run a full sync (`POST https://admin.hlx.page/code/adobe/helix-rum-js/<branch>/*`) of the exact branch and wait for it. The job must have synced the pushed commit, with no failed resources.
+2. Fail unless aem.live, aem-fastly.live and aem-cloudflare.live, the collector's three backends, serve the exact branch's `release-manifest.json` byte for byte and every file it lists with its SHA-384 and size. This retries for about a minute while the purge reaches every edge.
+3. Sync the aliases (`release-X-Y-x`, `release-X-x`) the same way, and fail unless aem.live and aem-fastly.live serve the new manifest for them.
+
+Code Sync doesn't purge aem-cloudflare.live: on 2 December 2026, `release-2-x` there still served the 26 November manifest after a full sync and a cache purge. A stale alias there is only a warning. The collector's Cloudflare backend then keeps resolving the alias to the release it has cached, which is still served verified.
+
+A failure fails the release after npm and the GitHub release are published; semantic-release reports it in Slack and in a GitHub issue. Rerunning the job won't help, because the version is already released. Run the full sync by hand for the branch it names (`AEM_ADMIN_API_KEY=... node release-sync.mjs sync <branch>`, or the `POST` above with an admin login), then check with the collector's `npm run verify-package-coverage`.
+
 ## Write-once exact releases
 
 A repository ruleset, **Write-once exact release branches**, covers `refs/heads/release-[0-9]*-[0-9]*-[0-9]*`, which is every exact version and prerelease branch. It blocks updates, force pushes and deletion, with **no bypass actors**, administrators included. Creating a new exact branch is still allowed for the publisher App, through the classic `release-*` protection. Alias branches such as `release-2-x` and `release-2-17-x` aren't matched and keep moving to the newest release.
