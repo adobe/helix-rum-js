@@ -89,8 +89,10 @@ function withDefaults(deps) {
     now: () => Date.now(),
     pollMs: 2000,
     syncTimeoutMs: 5 * 60 * 1000,
-    // How long to wait for the sync job of tagger.sh's push to show up.
+    // How long to wait for the sync job of tagger.sh's push to show up before the first
+    // full sync, and in total (from the start of the release) before giving up on it.
     pushSyncGraceMs: 30 * 1000,
+    pushWaitMs: 3 * 60 * 1000,
     verifyAttempts: 12,
     verifyDelayMs: 5000,
     requestTimeoutMs: 30 * 1000,
@@ -152,71 +154,148 @@ export async function checkKey({ owner, site, key }, deps = {}) {
 }
 
 /* eslint-disable no-await-in-loop -- polling is sequential by design */
-// Wait until no other Code Sync job for the branch is unfinished. The push itself starts
-// one (that is the job that can seed a new branch with another branch's files), so with
-// `push`, wait up to pushSyncGraceMs for it to appear: the full sync must write last.
-async function settle(d, {
-  owner, site, key, branch, since, exclude, push, deadline,
-}) {
-  const appearBy = d.now() + (push ? d.pushSyncGraceMs : 0);
+function jobUrl({ owner, site, branch }, name) {
+  return `${ADMIN}/job/${owner}/${site}/${branch}/code/${name}`;
+}
+
+// This branch's Code Sync jobs created since `since`. The list covers the whole site.
+async function branchJobs(d, ctx) {
+  const list = await admin(d, ctx.key, 'GET', `${ADMIN}/job/${ctx.owner}/${ctx.site}/${ctx.branch}/code`);
+  if (list.status !== 200 || !Array.isArray(list.body?.jobs)) {
+    fail(`cannot list Code Sync jobs for ${ctx.branch}: ${list.status} ${list.error}`.trim());
+  }
+  return list.body.jobs.filter((job) => job.branch === ctx.branch
+    && Date.parse(job.time) >= ctx.since);
+}
+
+// The commit a job synced; cached once known (a just-created job may not have one yet).
+async function syncedCommit(d, ctx, name) {
+  if (!ctx.shas.has(name)) {
+    const details = await admin(d, ctx.key, 'GET', `${jobUrl(ctx, name)}/details`);
+    const sha = details.body?.data?.sha;
+    if (details.status === 200 && typeof sha === 'string') {
+      ctx.shas.set(name, sha);
+    }
+  }
+  return ctx.shas.get(name);
+}
+
+// Wait until none of the branch's other jobs (not this script's own syncs) is unfinished.
+// Returns them.
+async function settle(d, ctx) {
   for (;;) {
-    const list = await admin(d, key, 'GET', `${ADMIN}/job/${owner}/${site}/${branch}/code`);
-    if (list.status !== 200 || !Array.isArray(list.body?.jobs)) {
-      fail(`cannot list Code Sync jobs for ${branch}: ${list.status} ${list.error}`.trim());
-    }
-    const jobs = list.body.jobs.filter((job) => job.branch === branch && job.name !== exclude
-      && Date.parse(job.time) >= since);
+    const jobs = (await branchJobs(d, ctx)).filter((job) => !ctx.own.has(job.name));
     const running = jobs.filter((job) => job.state !== 'stopped');
-    if (!running.length && (jobs.length || d.now() >= appearBy)) {
-      return;
+    if (!running.length) {
+      return jobs;
     }
-    if (d.now() >= deadline) {
-      fail(`Code Sync job ${running[0]?.name ?? '(push)'} for ${branch} did not finish in time`);
+    if (d.now() >= ctx.deadline) {
+      fail(`Code Sync job ${running[0].name} for ${ctx.branch} did not finish in time`);
     }
     await d.sleep(d.pollMs);
   }
 }
 
+// The push's own sync job is another job that synced the pushed commit. That is the job
+// that can seed a new branch with another branch's files. A recent job of another commit
+// (an earlier release or a manual sync) doesn't count.
+async function pushSeen(d, ctx, jobs) {
+  const shas = await Promise.all(jobs.map((job) => syncedCommit(d, ctx, job.name)));
+  return shas.includes(ctx.commit);
+}
+
+async function startSync(d, ctx) {
+  for (;;) {
+    const resp = await admin(d, ctx.key, 'POST', `${ADMIN}/code/${ctx.owner}/${ctx.site}/${ctx.branch}/*`);
+    if (resp.status === 202 && typeof resp.body?.links?.self === 'string') {
+      const job = resp.body.links.self;
+      const name = job.split('/').pop();
+      if (job !== jobUrl(ctx, name)) {
+        fail(`unexpected Code Sync job for ${ctx.branch}: ${job}`);
+      }
+      return { job, name };
+    }
+    if (!RETRY_STATUS.has(resp.status) || d.now() >= ctx.deadline) {
+      fail(`Code Sync of ${ctx.branch} did not start: ${resp.status} ${resp.error}`.trim());
+    }
+    await d.sleep(d.pollMs);
+  }
+}
+
+async function waitStopped(d, ctx, job) {
+  for (;;) {
+    const resp = await admin(d, ctx.key, 'GET', job);
+    if (resp.status === 200 && resp.body?.state === 'stopped') {
+      return;
+    }
+    if (d.now() >= ctx.deadline) {
+      fail(`Code Sync job ${job} did not finish within ${d.syncTimeoutMs / 1000}s (${resp.body?.state ?? resp.status})`);
+    }
+    await d.sleep(d.pollMs);
+  }
+}
+
+// A full sync of the branch that writes last. The push's own sync job can run at any
+// time, so this isn't done until that job was seen and has stopped: before the first
+// full sync (up to pushSyncGraceMs), or after it, until `pushBy`. A job that shows up
+// after a full sync started gets another full sync. If the push's job never shows up by
+// `pushBy`, this warns; a later one could still overwrite the sync.
 export async function syncBranch({
-  owner, site, key, branch, commit, since,
+  owner, site, key, branch, commit, since, pushBy,
 }, deps = {}) {
   const d = withDefaults(deps);
   requireKey(key);
   if (!BRANCH.test(branch)) {
     fail(`invalid branch name: ${branch}`);
   }
-  const deadline = d.now() + d.syncTimeoutMs;
   const ctx = {
-    owner, site, key, branch, deadline, since: since ?? d.now() - 2 * 60 * 1000,
+    owner,
+    site,
+    key,
+    branch,
+    commit,
+    since: since ?? d.now() - 2 * 60 * 1000,
+    deadline: d.now() + d.syncTimeoutMs,
+    shas: new Map(),
+    own: new Set(),
   };
-  await settle(d, { ...ctx, push: true });
+  const waitUntil = pushBy ?? d.now() + d.pushWaitMs;
+  const graceUntil = Math.min(d.now() + d.pushSyncGraceMs, waitUntil);
+  let jobs = await settle(d, ctx);
+  while (!(await pushSeen(d, ctx, jobs)) && d.now() < graceUntil) {
+    await d.sleep(d.pollMs);
+    jobs = await settle(d, ctx);
+  }
+  const seen = new Set(jobs.map((job) => job.name));
   let started;
+  let pushed;
   for (;;) {
-    const resp = await admin(d, key, 'POST', `${ADMIN}/code/${owner}/${site}/${branch}/*`);
-    if (resp.status === 202 && typeof resp.body?.links?.self === 'string') {
-      started = resp.body;
+    started = await startSync(d, ctx);
+    ctx.own.add(started.name);
+    await waitStopped(d, ctx, started.job);
+    let later;
+    for (;;) {
+      jobs = await settle(d, ctx);
+      later = jobs.filter((job) => !seen.has(job.name));
+      pushed = await pushSeen(d, ctx, jobs);
+      if (later.length || pushed || d.now() >= waitUntil) {
+        break;
+      }
+      await d.sleep(d.pollMs);
+    }
+    if (!later.length) {
       break;
     }
-    if (!RETRY_STATUS.has(resp.status) || d.now() >= deadline) {
-      fail(`Code Sync of ${branch} did not start: ${resp.status} ${resp.error}`.trim());
+    later.forEach((job) => seen.add(job.name));
+    if (d.now() >= ctx.deadline) {
+      fail(`Code Sync of ${branch}: jobs ${later.map((job) => job.name).join(', ')} ran after ${started.name} until the deadline`);
     }
-    await d.sleep(d.pollMs);
+    d.log(`Code Sync job ${later.map((job) => job.name).join(', ')} for ${branch} ran after ${started.name}; syncing again`);
   }
-  const job = started.links.self;
-  if (!job.startsWith(`${ADMIN}/job/${owner}/${site}/${branch}/code/`)) {
-    fail(`unexpected Code Sync job for ${branch}: ${job}`);
+  if (!pushed) {
+    d.log(`WARNING: no Code Sync job of the push (${commit.slice(0, 7)}) showed up for ${branch}. If AEM syncs the push later, it can overwrite this sync; check that aem.live serves the release (the collector's npm run verify-package-coverage).`);
   }
-  for (;;) {
-    const resp = await admin(d, key, 'GET', job);
-    if (resp.status === 200 && resp.body?.state === 'stopped') {
-      break;
-    }
-    if (d.now() >= deadline) {
-      fail(`Code Sync job ${job} did not finish within ${d.syncTimeoutMs / 1000}s (${resp.body?.state ?? resp.status})`);
-    }
-    await d.sleep(d.pollMs);
-  }
-  await settle(d, { ...ctx, exclude: started.job?.name });
+  const { job } = started;
   const details = await admin(d, key, 'GET', `${job}/details`);
   const { data = {}, progress = {}, error } = details.body ?? {};
   const problems = [];
@@ -238,7 +317,7 @@ export async function syncBranch({
   if (problems.length) {
     fail(`Code Sync of ${branch} (${job}): ${problems.join('; ')}`);
   }
-  d.log(`Synced ${branch} at ${commit.slice(0, 7)}: ${progress.processed ?? '?'} resources (${started.job?.name ?? job})`);
+  d.log(`Synced ${branch} at ${commit.slice(0, 7)}: ${progress.processed ?? '?'} resources (${started.name})`);
   return { job, progress };
 }
 
@@ -333,7 +412,13 @@ export async function syncRelease({ version, cwd = process.cwd(), key }, deps = 
     fail(`${moved.join(', ')} not at the release commit ${commit} of ${exact}`);
   }
   const base = {
-    owner, site, key, commit, manifestBytes, since: d.now() - 2 * 60 * 1000,
+    owner,
+    site,
+    key,
+    commit,
+    manifestBytes,
+    since: d.now() - 2 * 60 * 1000,
+    pushBy: d.now() + d.pushWaitMs,
   };
 
   await syncBranch({ ...base, branch: exact }, d);
@@ -364,8 +449,9 @@ export async function syncBranches({ branches, cwd = process.cwd(), key }, deps 
   }
   const heads = await headsAt(d, branches);
   const since = d.now() - 2 * 60 * 1000;
+  const pushBy = d.now() + d.pushWaitMs;
   await Promise.all(branches.map((branch) => syncBranch({
-    owner, site, key, branch, commit: heads.get(branch), since,
+    owner, site, key, branch, commit: heads.get(branch), since, pushBy,
   }, d)));
 }
 

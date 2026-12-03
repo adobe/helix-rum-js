@@ -132,7 +132,8 @@ function world(t, { version = '2.18.1', commit = COMMIT } = {}) {
       });
     }
     if (u.pathname === `/job/adobe/${site}/${u.pathname.split('/')[4]}/code` && method === 'GET') {
-      return json(200, { topic: 'code', jobs: w.jobs.map(jobView) });
+      // Site-wide, like the real list; a job shows up once it was created.
+      return json(200, { topic: 'code', jobs: w.jobs.filter((job) => job.time <= w.now).map(jobView) });
     }
     m = /^\/job\/adobe\/[^/]+\/([^/]+)\/code\/([^/]+)(\/details)?$/.exec(u.pathname);
     if (m) {
@@ -242,15 +243,75 @@ test('release: full sync of the exact branch, check on every host, then the alia
     assert.ok(checked.some((u) => u.host.endsWith(`.${host}`) && u.pathname === `/${p}`), `${host} ${p}`);
   }));
   assert.match(w.logs.at(-1), new RegExp(`^Verified ${pkgName}@2.18.1: ${exact} serves all 2 files`));
+  assert.ok(!w.logs.some((l) => l.startsWith('WARNING: no Code Sync job of the push')), w.logs.join('\n'));
+  assert.ok(w.now < T0 + 60000, `done at +${w.now - T0}ms, without waiting for the push jobs again`);
   w.assertNoLeak();
 });
 
 test('release: waits for the push sync job to appear, but not forever', async (t) => {
   const w = world(t, { version: '2.19.0-rc.1' });
+  const [exact] = releaseBranches('2.19.0-rc.1');
   await syncRelease({ version: '2.19.0-rc.1', cwd: w.cwd, key: KEY }, w.deps);
-  assert.deepEqual(w.posts(), ['release-2-19-0-rc-1']);
+  assert.deepEqual(w.posts(), [exact]);
   const post = w.calls.find((c) => c.method === 'POST');
   assert.ok(post.at >= T0 + 30000 && post.at < T0 + 40000, `POST at +${post.at - T0}ms`);
+  // Its own full sync synced the pushed commit too, but isn't the push's job.
+  const warning = w.logs.findIndex((l) => l.startsWith(`WARNING: no Code Sync job of the push (c0ffee0) showed up for ${exact}.`));
+  assert.ok(warning >= 0, w.logs.join('\n'));
+  assert.ok(w.now >= T0 + 3 * 60000 && w.now < T0 + 4 * 60000, `done at +${w.now - T0}ms`);
+  assert.ok(w.logs.findIndex((l) => l.startsWith('Verified ')) > warning);
+});
+
+test('release: a push sync job that shows up after the full sync stopped gets another full sync', async (t) => {
+  const w = world(t, { version: '2.19.0-rc.1' });
+  const [exact] = releaseBranches('2.19.0-rc.1');
+  // The push's job shows up 90s late: after the grace period and after the first full
+  // sync (job-2) stopped.
+  const late = w.addJob(exact, { time: T0 + 90000, runMs: 5000 });
+  await syncRelease({ version: '2.19.0-rc.1', cwd: w.cwd, key: KEY }, w.deps);
+  const posts = w.calls.filter((c) => c.method === 'POST');
+  assert.deepEqual(w.posts(), [exact, exact]);
+  assert.ok(posts[0].at < T0 + 40000, `first POST at +${posts[0].at - T0}ms`);
+  assert.ok(posts[1].at >= late.stopAt, 'the second full sync starts after the late push job stopped');
+  assert.ok(w.logs.includes(`Code Sync job ${late.name} for ${exact} ran after job-2; syncing again`), w.logs.join('\n'));
+  assert.match(w.logs.find((l) => l.startsWith(`Synced ${exact}`)), /\(job-3\)$/);
+  assert.ok(!w.logs.some((l) => l.startsWith('WARNING: no Code Sync job of the push')));
+  // Every file is checked after the last full sync.
+  const verified = w.calls.filter((c) => c.url.includes(`${exact}--`) && c.at >= posts[1].at);
+  assert.ok(verified.length >= HOSTS.length * 3, `${verified.length} checks after the last sync`);
+});
+
+test('release: a recent job of another commit is not the push sync job', async (t) => {
+  const w = world(t, { version: '2.19.0-rc.1' });
+  const [exact] = releaseBranches('2.19.0-rc.1');
+  // A manual sync of an older commit a minute ago, then the push's own job, 10s late.
+  w.addJob(exact, { time: T0 - 60000, sha: 'a'.repeat(40) });
+  w.addJob(exact, { time: T0 + 10000, runMs: 5000 });
+  await syncRelease({ version: '2.19.0-rc.1', cwd: w.cwd, key: KEY }, w.deps);
+  assert.deepEqual(w.posts(), [exact]);
+  const post = w.calls.find((c) => c.method === 'POST');
+  assert.ok(post.at >= T0 + 15000 && post.at < T0 + 30000, `POST at +${post.at - T0}ms`);
+});
+
+test('release: a sync job that shows up after the full sync started gets another full sync', async (t) => {
+  const w = world(t, { version: '2.19.0-rc.1' });
+  const [exact] = releaseBranches('2.19.0-rc.1');
+  const { fetch } = w.deps;
+  let late;
+  w.deps.fetch = async (url, opts) => {
+    const resp = await fetch(url, opts);
+    if (!late && opts?.method === 'POST') {
+      // The push's sync job, delayed past the grace period, starts right after ours.
+      late = w.addJob(exact, { time: w.now + 1000, runMs: 9000 });
+    }
+    return resp;
+  };
+  await syncRelease({ version: '2.19.0-rc.1', cwd: w.cwd, key: KEY }, w.deps);
+  assert.deepEqual(w.posts(), [exact, exact]);
+  assert.ok(w.logs.includes(`Code Sync job ${late.name} for ${exact} ran after job-1; syncing again`), w.logs.join('\n'));
+  const second = w.calls.filter((c) => c.method === 'POST')[1];
+  assert.ok(second.at >= late.stopAt, 'the second full sync starts after the late job stopped');
+  assert.match(w.logs.find((l) => l.startsWith(`Synced ${exact}`)), /\(job-3\)$/);
 });
 
 test('release: waits until aem.live serves the release', async (t) => {
