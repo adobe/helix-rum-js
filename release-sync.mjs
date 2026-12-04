@@ -35,8 +35,9 @@ import { pathToFileURL } from 'node:url';
 import { DEFAULT_MANIFEST, readManifest } from './release-manifest.mjs';
 
 export const ADMIN = 'https://admin.hlx.page';
-// The collector's three backends: rum.hlx.page/rum.hlx3.page read aem.live and
-// aem-fastly.live, rum.hlx-cloudflare.page reads aem-cloudflare.live.
+// The aem.live hosts the collector reads: rum.hlx.page reads aem.live,
+// rum.hlx-cloudflare.page reads aem-cloudflare.live, and the collector's Fastly CI
+// deployment reads aem-fastly.live.
 export const HOSTS = ['aem.live', 'aem-fastly.live', 'aem-cloudflare.live'];
 // Code Sync doesn't purge aem-cloudflare.live (seen 2 Dec 2026: release-2-x kept serving a
 // 5-day-old manifest after a full sync and a cache purge). New exact branches aren't cached
