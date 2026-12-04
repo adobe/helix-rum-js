@@ -35,7 +35,11 @@ AEM Code Sync starts a new branch from an existing branch's content and then app
 
 So every release runs `node release-sync.mjs release <version>` in semantic-release's publish step, right after `tagger.sh --push`:
 
-1. Wait for the sync job the push started (up to 30 seconds for it to appear), then run a full sync (`POST https://admin.hlx.page/code/adobe/helix-rum-js/<branch>/*`) of the exact branch and wait for it. The job must have synced the pushed commit, with no failed resources.
+1. Run a full sync (`POST https://admin.hlx.page/code/adobe/helix-rum-js/<branch>/*`) of the exact branch that writes after the push's own sync job, the job that can seed the branch with another branch's files. That's the branch's job that synced the pushed commit and isn't one of the script's own.
+   - If the push's job shows up within 30 seconds, the full sync starts after it has stopped.
+   - Otherwise the full sync starts anyway, and the script keeps watching the branch's jobs for up to 3 minutes from the start of the step. Any job that shows up after a full sync started gets another full sync once it has stopped.
+   - If the push's job never shows up, the script logs a warning: a later one could still overwrite the sync. The collector's scheduled coverage check would catch that.
+   - The full sync must have synced the pushed commit, with no failed resources.
 2. Fail unless aem.live, aem-fastly.live and aem-cloudflare.live, the collector's three backends, serve the exact branch's `release-manifest.json` byte for byte and every file it lists with its SHA-384 and size. This retries for about a minute while the purge reaches every edge.
 3. Sync the aliases (`release-X-Y-x`, `release-X-x`) the same way, and fail unless aem.live and aem-fastly.live serve the new manifest for them.
 
