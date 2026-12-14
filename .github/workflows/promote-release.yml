@@ -1,0 +1,51 @@
+name: Promote a published release
+# Recovery for a release whose exact release-X-Y-Z branch is published but whose aliases
+# (release-X-Y-x, release-X-x) were not moved, because the release job failed after
+# tagger.sh --exact (for example, aem.live didn't serve the exact branch in time). Runs the
+# rest of the release: sync and check the exact branch, move the aliases, sync and check them.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Published version, e.g. 2.18.2'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    environment: release
+    permissions:
+      contents: read # release-* writes use the publisher App token below
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Mint a release-branch token
+        # Short-lived installation token for helix-rum-release-publisher, the only
+        # identity allowed to write release-* branches. Key lives in this environment.
+        id: publisher
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ steps.publisher.outputs.token }}
+          persist-credentials: true
+          # tagger.sh --promote checks that the release was built from main's history.
+          fetch-depth: 0
+      - name: Use Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.x'
+      - name: Sync, check and promote
+        env:
+          VERSION: ${{ inputs.version }}
+          AEM_ADMIN_API_KEY: ${{ secrets.AEM_ADMIN_API_KEY }}
+        run: |
+          node release-sync.mjs check
+          node release-sync.mjs promote "$VERSION"

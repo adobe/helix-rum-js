@@ -14,14 +14,18 @@
 // Code Sync of the release branches, and a check of what aem.live serves for them.
 //
 //   node release-sync.mjs check              semantic-release verifyConditions: the API key
-//   node release-sync.mjs release <version>  semantic-release publish, after tagger.sh --push
+//   node release-sync.mjs release <version>  semantic-release publish, after tagger.sh --exact
+//   node release-sync.mjs promote <version>  the same for a published release (recovery)
 //   node release-sync.mjs sync <branch>...   sync only (delivery canary)
 //
 // AEM Code Sync starts a new branch from the content of an existing one and then applies only
 // the pushed commit's changes, so a new exact branch can serve another release's files
 // (release-2-53-1 served 2.53.0's form plugin). The collector refuses a version whose served
-// manifest or files don't match. So every release runs a full sync of each branch it wrote,
+// manifest or files don't match. So every release runs a full sync of the exact branch,
 // waits for the sync jobs, and fails unless aem.live serves the published manifest and files.
+// Only then does it move the aliases (tagger.sh --promote) and sync and check those: until
+// then they keep pointing at the previous release, which aem.live serves, so the collector
+// never resolves an alias to a version aem.live isn't serving yet.
 //
 // AEM_ADMIN_API_KEY is the site's admin API key (role develop), in the release environment.
 import { Buffer } from 'node:buffer';
@@ -81,12 +85,42 @@ export function gitRemoteHeads(branches) {
   }));
 }
 
+// The release manifest of a published exact branch, from git (the promote command, which runs
+// without a build).
+export function gitArtifactManifest(branch, commit, cwd) {
+  execFileSync('git', ['fetch', '--quiet', '--no-tags', 'origin', `refs/heads/${branch}`], { cwd });
+  const fetched = execFileSync('git', ['rev-parse', 'FETCH_HEAD'], { cwd, encoding: 'utf8' }).trim();
+  if (fetched !== commit) {
+    fail(`${branch} moved while reading it: ${fetched}, not ${commit}`);
+  }
+  return execFileSync('git', ['show', `${commit}:${DEFAULT_MANIFEST}`], { cwd });
+}
+
+function parseManifest(bytes) {
+  let manifest;
+  try {
+    manifest = JSON.parse(bytes.toString('utf8'));
+  } catch (e) {
+    fail(`${DEFAULT_MANIFEST} is not JSON`);
+  }
+  if (manifest?.schema !== 1 || typeof manifest.files !== 'object' || !manifest.files) {
+    fail(`${DEFAULT_MANIFEST} is not a schema 1 release manifest`);
+  }
+  return manifest;
+}
+
 function withDefaults(deps) {
   return {
     fetch: globalThis.fetch,
     sleep: (ms) => delay(ms),
     log: (message) => process.stderr.write(`${message}\n`),
     remoteHeads: gitRemoteHeads,
+    // tagger.sh pushes as the publisher App (the checkout's credentials); its output goes to
+    // stderr, since semantic-release reads a publish command's stdout.
+    promote: (version, cwd) => execFileSync('/bin/bash', ['./tagger.sh', version, '--promote'], {
+      cwd, stdio: ['ignore', 2, 2],
+    }),
+    artifactManifest: gitArtifactManifest,
     now: () => Date.now(),
     pollMs: 2000,
     syncTimeoutMs: 5 * 60 * 1000,
@@ -395,23 +429,21 @@ async function headsAt(d, branches) {
   return heads;
 }
 
-export async function syncRelease({ version, cwd = process.cwd(), key }, deps = {}) {
+export async function syncRelease({
+  version, cwd = process.cwd(), key, manifestBytes: given,
+}, deps = {}) {
   const d = withDefaults(deps);
   requireKey(key);
-  const manifest = readManifest(cwd, DEFAULT_MANIFEST);
-  const manifestBytes = readFileSync(join(cwd, DEFAULT_MANIFEST));
+  const manifestBytes = given ?? readFileSync(join(cwd, DEFAULT_MANIFEST));
+  const manifest = given ? parseManifest(given) : readManifest(cwd, DEFAULT_MANIFEST);
   if (manifest.version !== version) {
     fail(`${DEFAULT_MANIFEST} is for ${manifest.version}, not ${version}`);
   }
   const { owner, site } = siteFor(manifest.package);
   const [exact, ...aliases] = releaseBranches(version);
-  // tagger.sh pushed all of them atomically to one artifact commit.
-  const heads = await headsAt(d, [exact, ...aliases]);
+  // tagger.sh --exact pushed only the exact branch; the aliases still name the previous release.
+  const heads = await headsAt(d, [exact]);
   const commit = heads.get(exact);
-  const moved = aliases.filter((branch) => heads.get(branch) !== commit);
-  if (moved.length) {
-    fail(`${moved.join(', ')} not at the release commit ${commit} of ${exact}`);
-  }
   const base = {
     owner,
     site,
@@ -427,9 +459,22 @@ export async function syncRelease({ version, cwd = process.cwd(), key }, deps = 
     ...base, branch: exact, host, files: manifest.files,
   })), d);
 
-  await Promise.all(aliases.map((branch) => syncBranch({ ...base, branch }, d)));
+  if (!aliases.length) {
+    d.log(`Verified ${manifest.package}@${version}: ${exact} serves all ${Object.keys(manifest.files).length} files on ${HOSTS.join(', ')}`);
+    return;
+  }
+
+  // The exact branch is served: now move the aliases to it, then sync and check them.
+  await d.promote(version, cwd);
+  const promoted = await headsAt(d, aliases);
+  const behind = aliases.filter((branch) => promoted.get(branch) !== commit);
+  if (behind.length) {
+    fail(`${behind.join(', ')} not at the release commit ${commit} of ${exact} after promoting`);
+  }
+  const aliasBase = { ...base, since: d.now() - 2 * 60 * 1000, pushBy: d.now() + d.pushWaitMs };
+  await Promise.all(aliases.map((branch) => syncBranch({ ...aliasBase, branch }, d)));
   await verifyServed(aliases.flatMap((branch) => ALIAS_HOSTS.map((host) => ({
-    ...base, branch, host,
+    ...aliasBase, branch, host,
   }))), d);
   const cached = HOSTS.filter((host) => !ALIAS_HOSTS.includes(host));
   const stale = (await Promise.all(aliases.flatMap((branch) => cached.map((host) => servedProblems({
@@ -437,7 +482,20 @@ export async function syncRelease({ version, cwd = process.cwd(), key }, deps = 
   }, d))))).flat();
   stale.forEach((problem) => d.log(`WARNING: ${problem}. Code Sync doesn't purge this cache; the collector there keeps resolving the alias to the release it has cached until the cache expires.`));
 
-  d.log(`Verified ${manifest.package}@${version}: ${exact} serves all ${Object.keys(manifest.files).length} files on ${HOSTS.join(', ')}${aliases.length ? `; ${aliases.join(', ')} serve its manifest on ${ALIAS_HOSTS.join(', ')}` : ''}`);
+  d.log(`Verified ${manifest.package}@${version}: ${exact} serves all ${Object.keys(manifest.files).length} files on ${HOSTS.join(', ')}; ${aliases.join(', ')} serve its manifest on ${ALIAS_HOSTS.join(', ')}`);
+}
+
+// Recovery, for a release whose exact branch is published but whose aliases were not moved
+// (the release job failed in between): the same steps, with the manifest from the branch.
+export async function promoteRelease({ version, cwd = process.cwd(), key }, deps = {}) {
+  const d = withDefaults(deps);
+  requireKey(key);
+  const [exact] = releaseBranches(version);
+  const heads = await headsAt(d, [exact]);
+  const manifestBytes = Buffer.from(await d.artifactManifest(exact, heads.get(exact), cwd));
+  return syncRelease({
+    version, cwd, key, manifestBytes,
+  }, d);
 }
 
 export async function syncBranches({ branches, cwd = process.cwd(), key }, deps = {}) {
@@ -464,10 +522,12 @@ async function main([command, ...args]) {
     await checkKey({ owner, site, key });
   } else if (command === 'release' && args.length === 1) {
     await syncRelease({ version: args[0], cwd, key });
+  } else if (command === 'promote' && args.length === 1) {
+    await promoteRelease({ version: args[0], cwd, key });
   } else if (command === 'sync' && args.length > 0) {
     await syncBranches({ branches: args, cwd, key });
   } else {
-    fail('usage: check | release <version> | sync <branch>...');
+    fail('usage: check | release <version> | promote <version> | sync <branch>...');
   }
 }
 

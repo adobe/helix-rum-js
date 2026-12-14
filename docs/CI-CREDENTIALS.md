@@ -71,7 +71,7 @@ Allow only reviewed `main`. Keep the npm trusted publisher bound to environment 
 
 For the 2.x workflows, `tagger.sh` starts from the checked-out source commit and adds only explicitly listed generated files using an isolated Git index. It does not check out another branch, reset source history, borrow staged changes or modify the working tree.
 
-- A stable version such as 2.3.4 updates `release-2-3-4`, `release-2-3-x` and `release-2-x` to one artifact commit.
+- A stable version such as 2.3.4 publishes `release-2-3-4` first (`--exact`). Once aem.live serves it, `tagger.sh 2.3.4 --promote` points `release-2-3-x` and `release-2-x` at the same artifact commit (see [RELEASE-MANIFEST.md](RELEASE-MANIFEST.md)). Without `--exact`, all three refs are updated in one push, as before.
 - A prerelease updates only its normalized exact branch.
 - With `--push`, remote refs are updated atomically using explicit per-ref leases. A rejected or concurrently changed ref fails the whole push; there is no partial/sequential fallback.
 - Without `--push`, local refs are updated transactionally for inspection. Checked-out release refs are refused.

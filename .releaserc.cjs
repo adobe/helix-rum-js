@@ -49,10 +49,11 @@ module.exports = {
     }],
     ["@semantic-release/exec", {
       "verifyReleaseCmd": "./tagger.sh ${nextRelease.version} --check",
-      "publishCmd": "./tagger.sh ${nextRelease.version} --manifest release-manifest.json package.json package-lock.json release-notes.md --push"
+      "publishCmd": "./tagger.sh ${nextRelease.version} --manifest release-manifest.json package.json package-lock.json release-notes.md --exact --push"
     }],
-    // After tagger.sh pushed the release branches: full AEM Code Sync of each, then fail
-    // unless aem.live serves the published manifest and files (docs/RELEASE-MANIFEST.md).
+    // After tagger.sh pushed the exact branch: full AEM Code Sync of it, and fail unless aem.live
+    // serves the published manifest and files. Only then tagger.sh --promote moves the aliases,
+    // which are synced and checked the same way (docs/RELEASE-MANIFEST.md).
     // verifyConditions checks AEM_ADMIN_API_KEY before anything is published.
     ["@semantic-release/exec", {
       "verifyConditionsCmd": "node release-sync.mjs check",

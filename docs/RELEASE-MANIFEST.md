@@ -33,7 +33,7 @@ curl -s --compressed https://release-X-Y-Z--helix-rum-js--adobe.aem.live/<path> 
 
 AEM Code Sync starts a new branch from an existing branch's content and then applies only the pushed commit's changes. On 1 December 2026 that left helix-rum-enhancer's new `release-2-53-1` serving 2.53.0's manifest and form plugin, while `release-2-x` served 2.53.1. The collector only serves files that match the exact branch's manifest, so it would have refused every `^2` enhancer request.
 
-So every release runs `node release-sync.mjs release <version>` in semantic-release's publish step, right after `tagger.sh --push`:
+So a release publishes in two steps. semantic-release's publish step first runs `tagger.sh --exact --push`, which pushes only the exact `release-X-Y-Z` branch; the aliases (`release-X-Y-x`, `release-X-x`) keep naming the previous release. Then `node release-sync.mjs release <version>`:
 
 1. Run a full sync (`POST https://admin.hlx.page/code/adobe/helix-rum-js/<branch>/*`) of the exact branch that writes after the push's own sync job, the job that can seed the branch with another branch's files. That's the branch's job that synced the pushed commit and isn't one of the script's own.
    - If the push's job shows up within 30 seconds, the full sync starts after it has stopped.
@@ -41,11 +41,19 @@ So every release runs `node release-sync.mjs release <version>` in semantic-rele
    - If the push's job never shows up, the script logs a warning: a later one could still overwrite the sync. The collector's scheduled coverage check would catch that.
    - The full sync must have synced the pushed commit, with no failed resources.
 2. Fail unless aem.live, aem-fastly.live and aem-cloudflare.live, the collector's three backends, serve the exact branch's `release-manifest.json` byte for byte and every file it lists with its SHA-384 and size. This retries for about a minute while the purge reaches every edge.
-3. Sync the aliases (`release-X-Y-x`, `release-X-x`) the same way, and fail unless aem.live and aem-fastly.live serve the new manifest for them.
+3. Only then run `tagger.sh <version> --promote`, which points the aliases at the exact branch's artifact commit, in one atomic push with leases. It refuses anything but this version's artifact commit built from `main`'s history, and never moves an alias back to an older release.
+4. Sync the aliases the same way, and fail unless aem.live and aem-fastly.live serve the new manifest for them.
+
+Until step 3, an alias names a release that aem.live already serves, so the collector never resolves `^2` to a version whose branch isn't served yet, and no CDN caches a missing or stale exact branch for it.
 
 Code Sync doesn't purge aem-cloudflare.live: on 2 December 2026, `release-2-x` there still served the 26 November manifest after a full sync and a cache purge. A stale alias there is only a warning. The collector's Cloudflare backend then keeps resolving the alias to the release it has cached, which is still served verified.
 
-A failure fails the release after npm and the GitHub release are published; semantic-release reports it in Slack and in a GitHub issue. Rerunning the job won't help, because the version is already released. Run the full sync by hand for the branch it names (`AEM_ADMIN_API_KEY=... node release-sync.mjs sync <branch>`, or the `POST` above with an admin login), then check with the collector's `npm run verify-package-coverage`.
+A failure fails the release after npm and the GitHub release are published; semantic-release reports it in Slack and in a GitHub issue. Rerunning the job won't help, because the version is already released.
+
+- **Failed before step 3** (the exact branch wasn't served in time): the aliases still name the previous release, which the collector keeps serving. Once aem.live serves the exact branch, run **Promote a published release** (`promote-release.yml`, manual, `main` only, `release` environment) with the version. It runs steps 1 to 4 with the manifest from the exact branch; it's safe to run again.
+- **Failed after step 3** (an alias wasn't served in time): run the same workflow, or a full sync of the branch it names (`AEM_ADMIN_API_KEY=... node release-sync.mjs sync <branch>`, or the `POST` above with an admin login).
+
+Then check with the collector's `npm run verify-package-coverage`.
 
 ## Write-once exact releases
 
