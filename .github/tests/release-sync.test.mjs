@@ -22,7 +22,7 @@ import process from 'node:process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  ALIAS_HOSTS, HOSTS, checkKey, releaseBranches, siteFor, syncBranches, syncRelease,
+  ALIAS_HOSTS, HOSTS, checkKey, promoteRelease, releaseBranches, siteFor, syncBranches, syncRelease,
 } from '../../release-sync.mjs';
 
 const root = new URL('../../', import.meta.url);
@@ -59,7 +59,10 @@ function world(t, { version = '2.18.1', commit = COMMIT } = {}) {
   writeFileSync(join(cwd, 'package.json'), `${JSON.stringify({ name: pkgName, version })}\n`);
 
   const branches = releaseBranches(version);
-  const heads = new Map(branches.map((b) => [b, commit]));
+  const [exactBranch, ...aliasBranches] = branches;
+  // tagger.sh --exact pushed the exact branch; the aliases still name the previous release.
+  const PREVIOUS = 'b0'.padEnd(40, '0');
+  const heads = new Map(branches.map((b) => [b, b === exactBranch ? commit : PREVIOUS]));
   const served = new Map();
   const serve = (host, branch, files) => served.set(`${host} ${branch}`, files);
   const release = { 'release-manifest.json': manifestText, ...content };
@@ -157,7 +160,21 @@ function world(t, { version = '2.18.1', commit = COMMIT } = {}) {
     log: (message) => w.logs.push(message),
     remoteHeads: async (bs) => new Map(bs.filter((b) => heads.has(b))
       .map((b) => [b, heads.get(b)])),
+    // tagger.sh --promote: moves the aliases, and their pushes start sync jobs.
+    promote: async (v) => {
+      w.promotions.push({ version: v, at: w.now, calls: w.calls.length });
+      aliasBranches.forEach((b) => {
+        heads.set(b, commit);
+        w.addJob(b, { time: w.now + 500 });
+      });
+    },
+    artifactManifest: async (branch, sha) => {
+      w.artifactReads.push({ branch, sha });
+      return Buffer.from(manifestText);
+    },
   };
+  w.promotions = [];
+  w.artifactReads = [];
   w.posts = () => w.calls.filter((c) => c.method === 'POST').map((c) => c.url.split('/')[6]);
   w.assertNoLeak = (error) => {
     assert.ok(!JSON.stringify(w.logs).includes(KEY), 'key in logs');
@@ -227,8 +244,9 @@ test('check: refuses a missing, foreign or under-privileged key', async (t) => {
 test('release: full sync of the exact branch, check on every host, then the aliases', async (t) => {
   const w = world(t);
   const [exact, ...aliases] = releaseBranches('2.18.1');
-  // The push started its own sync jobs a moment ago.
-  [exact, ...aliases].forEach((b) => w.addJob(b, { time: T0 - 1000, runMs: 8000 }));
+  // tagger.sh --exact started the exact branch's sync job a moment ago; the aliases' jobs
+  // start when they are promoted.
+  w.addJob(exact, { time: T0 - 1000, runMs: 8000 });
   await syncRelease({ version: '2.18.1', cwd: w.cwd, key: KEY }, w.deps);
 
   const posts = w.posts();
@@ -236,12 +254,16 @@ test('release: full sync of the exact branch, check on every host, then the alia
   assert.deepEqual(posts.slice(1).sort(), [...aliases].sort());
   const firstPost = w.calls.find((c) => c.method === 'POST');
   assert.ok(firstPost.at >= T0 + 7000, 'the full sync starts after the push sync job stopped');
-  // Every file of the exact branch on every host, before any alias is synced.
-  const aliasPost = w.calls.findIndex((c) => c.method === 'POST' && c.url.includes(`/${aliases[0]}/`));
-  const checked = w.calls.slice(0, aliasPost).filter((c) => c.url.includes(`${exact}--`)).map((c) => new URL(c.url));
+  // Every file of the exact branch on every host, then the aliases are promoted, then synced.
+  assert.equal(w.promotions.length, 1);
+  const [{ calls: promotedAt }] = w.promotions;
+  const checked = w.calls.slice(0, promotedAt).filter((c) => c.url.includes(`${exact}--`)).map((c) => new URL(c.url));
   HOSTS.forEach((host) => ['release-manifest.json', 'dist/a.js', 'dist/b.js'].forEach((p) => {
     assert.ok(checked.some((u) => u.host.endsWith(`.${host}`) && u.pathname === `/${p}`), `${host} ${p}`);
   }));
+  const aliasPost = w.calls.findIndex((c) => c.method === 'POST' && c.url.includes(`/${aliases[0]}/`));
+  assert.ok(aliasPost >= promotedAt, 'aliases are synced only after they are promoted');
+  assert.ok(!w.calls.slice(0, promotedAt).some((c) => aliases.some((b) => c.url.includes(`${b}--`) || c.url.includes(`/${b}/`))), 'nothing touches an alias before it is promoted');
   assert.match(w.logs.at(-1), new RegExp(`^Verified ${pkgName}@2.18.1: ${exact} serves all 2 files`));
   assert.ok(!w.logs.some((l) => l.startsWith('WARNING: no Code Sync job of the push')), w.logs.join('\n'));
   assert.ok(w.now < T0 + 60000, `done at +${w.now - T0}ms, without waiting for the push jobs again`);
@@ -393,8 +415,6 @@ test('release: refuses before any request when inputs are inconsistent', async (
   const w = world(t);
   await assert.rejects(syncRelease({ version: '2.18.1', cwd: w.cwd, key: undefined }, w.deps), /AEM_ADMIN_API_KEY is not set/);
   await assert.rejects(syncRelease({ version: '2.18.2', cwd: w.cwd, key: KEY }, w.deps), /release-manifest.json is for 2.18.1, not 2.18.2/);
-  w.heads.set('release-2-x', 'a'.repeat(40));
-  await assert.rejects(syncRelease({ version: '2.18.1', cwd: w.cwd, key: KEY }, w.deps), /release-2-x not at the release commit/);
   w.heads.delete('release-2-18-1');
   await assert.rejects(syncRelease({ version: '2.18.1', cwd: w.cwd, key: KEY }, w.deps), /not on origin: release-2-18-1/);
   assert.equal(w.calls.length, 0);
@@ -408,4 +428,54 @@ test('sync: the delivery canary syncs its branch at the pushed commit', async (t
   assert.deepEqual(w.posts(), ['release-0-0-0-auth-42']);
   assert.match(w.logs.at(-1), /^Synced release-0-0-0-auth-42 at c0ffee0/);
   await assert.rejects(syncBranches({ branches: ['../main'], cwd: w.cwd, key: KEY }, w.deps), /invalid branch name/);
+});
+
+test('release: the aliases are not promoted while the exact branch is not served', async (t) => {
+  const w = world(t);
+  const [exact] = releaseBranches('2.18.1');
+  w.serve('aem.live', exact, w.previous);
+  await assert.rejects(syncRelease({ version: '2.18.1', cwd: w.cwd, key: KEY }, w.deps), /does not serve the release/);
+  assert.deepEqual(w.promotions, []);
+  assert.equal(w.heads.get('release-2-x'), 'b0'.padEnd(40, '0'));
+});
+
+test('release: fails when promoting did not move every alias', async (t) => {
+  const w = world(t);
+  w.deps.promote = async () => {
+    w.heads.set('release-2-18-x', COMMIT);
+  };
+  await assert.rejects(
+    syncRelease({ version: '2.18.1', cwd: w.cwd, key: KEY }, w.deps),
+    new RegExp(`release-2-x not at the release commit ${COMMIT} of release-2-18-1 after promoting`),
+  );
+  const failing = world(t);
+  failing.deps.promote = async () => {
+    throw new Error('tagger: stale lease');
+  };
+  await assert.rejects(syncRelease({ version: '2.18.1', cwd: failing.cwd, key: KEY }, failing.deps), /stale lease/);
+  assert.deepEqual(failing.posts(), ['release-2-18-1']);
+});
+
+test('release: a prerelease has no aliases to promote', async (t) => {
+  const w = world(t, { version: '2.19.0-rc.1' });
+  await syncRelease({ version: '2.19.0-rc.1', cwd: w.cwd, key: KEY }, w.deps);
+  assert.deepEqual(w.promotions, []);
+  assert.match(w.logs.at(-1), /^Verified .*@2\.19\.0-rc\.1: release-2-19-0-rc-1 serves all 2 files/);
+});
+
+test('promote: finishes a published release from its exact branch, without a build', async (t) => {
+  const w = world(t);
+  rmSync(join(w.cwd, 'release-manifest.json'));
+  await promoteRelease({ version: '2.18.1', cwd: w.cwd, key: KEY }, w.deps);
+  assert.deepEqual(w.artifactReads, [{ branch: 'release-2-18-1', sha: COMMIT }]);
+  assert.equal(w.promotions.length, 1);
+  assert.equal(w.heads.get('release-2-x'), COMMIT);
+  assert.match(w.logs.at(-1), /^Verified .*@2\.18\.1/);
+  // The branch's manifest must be this version's.
+  const other = world(t);
+  other.deps.artifactManifest = async () => Buffer.from('{"schema":1,"version":"2.18.0","package":"@adobe/helix-rum-js","files":{}}');
+  await assert.rejects(promoteRelease({ version: '2.18.1', cwd: other.cwd, key: KEY }, other.deps), /is for 2\.18\.0, not 2\.18\.1/);
+  other.deps.artifactManifest = async () => Buffer.from('not json');
+  await assert.rejects(promoteRelease({ version: '2.18.1', cwd: other.cwd, key: KEY }, other.deps), /is not JSON/);
+  assert.deepEqual(other.promotions, []);
 });

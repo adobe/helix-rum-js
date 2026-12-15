@@ -8,7 +8,7 @@ fail() {
 }
 
 if (( $# < 2 )); then
-  fail 'Usage: tagger.sh <version> --check | <version> [--manifest release-manifest.json] [files...] [--push]'
+  fail 'Usage: tagger.sh <version> --check | <version> --promote | <version> [--manifest release-manifest.json] [files...] [--exact] [--push]'
 fi
 VERSION=$1
 shift
@@ -20,12 +20,16 @@ shift
 
 PUSH=false
 CHECK=false
+EXACT=false
+PROMOTE=false
 MANIFEST=''
 FILES=()
 while (( $# )); do
   case "$1" in
     --push) PUSH=true ;;
     --check) CHECK=true ;;
+    --exact) EXACT=true ;;
+    --promote) PROMOTE=true ;;
     --manifest)
       (( $# > 1 )) || fail '--manifest requires a path'
       MANIFEST=$2
@@ -51,6 +55,91 @@ done
 # Exact-version branches are write-once (also enforced by a repository ruleset).
 # Aliases such as release-2-x move to the newest release.
 EXACT_REF=${REFS[0]}
+
+if [[ "$PROMOTE" == true ]]; then
+  # Second half of a release (release-sync.mjs runs it once the exact branch is verified on
+  # aem.live): point the aliases at the exact branch's artifact commit. Until then they keep
+  # serving the previous release, so the collector never resolves an alias to a version that
+  # aem.live isn't serving yet. Idempotent; a prerelease has no aliases.
+  (( ${#FILES[@]} == 0 )) && [[ "$PUSH" == false && -z "$MANIFEST" && "$EXACT" == false && "$CHECK" == false ]] \
+    || fail '--promote takes no files, --manifest, --exact, --check or --push'
+  ALIAS_REFS=("${REFS[@]:1}")
+  if (( ${#ALIAS_REFS[@]} == 0 )); then
+    printf 'No aliases to promote for %s\n' "$VERSION"
+    exit 0
+  fi
+  REMOTE_STATE=$(git ls-remote --heads origin "${REFS[@]}")
+  remote_oid() {
+    local oid name
+    while IFS=$'\t' read -r oid name; do
+      if [[ "$name" == "$1" ]]; then
+        printf '%s' "$oid"
+      fi
+    done <<< "$REMOTE_STATE"
+  }
+  ARTIFACT=$(remote_oid "$EXACT_REF")
+  [[ -n "$ARTIFACT" ]] || fail "Cannot promote $VERSION: $EXACT_REF is not on origin"
+  git fetch --quiet --no-tags origin "$EXACT_REF" || fail "Cannot fetch $EXACT_REF"
+  [[ "$(git rev-parse FETCH_HEAD)" == "$ARTIFACT" ]] || fail "$EXACT_REF moved while promoting"
+  # Only this version's artifact commit, built from a commit of this branch, may become an alias.
+  [[ "$(git log -1 --format=%s "$ARTIFACT")" == "Release artifacts for version $VERSION" ]] \
+    || fail "$EXACT_REF is not the artifact commit for $VERSION"
+  ARTIFACT_MANIFEST=$(git show "$ARTIFACT:release-manifest.json" 2>/dev/null || true)
+  MANIFEST_VERSION=$(printf '%s' "$ARTIFACT_MANIFEST" \
+    | node -e 'let s="";process.stdin.on("data",(c)=>{s+=c;}).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).version))}catch(e){}})')
+  [[ "$MANIFEST_VERSION" == "$VERSION" ]] \
+    || fail "$EXACT_REF has no release-manifest.json for $VERSION (found: ${MANIFEST_VERSION:-none})"
+  BUILT_FROM=$(git rev-parse "$ARTIFACT^")
+  if [[ "$BUILT_FROM" != "$(git rev-parse 'HEAD^{commit}')" ]]; then
+    git merge-base --is-ancestor "$BUILT_FROM" HEAD 2>/dev/null \
+      || fail "$EXACT_REF was built from $BUILT_FROM, which is not in the history of HEAD"
+  fi
+  # The version an alias names now: its release manifest, or package.json for older releases.
+  version_at() {
+    { git show "$1:release-manifest.json" 2>/dev/null || git show "$1:package.json" 2>/dev/null || true; } \
+      | node -e 'let s="";process.stdin.on("data",(c)=>{s+=c;}).on("end",()=>{try{process.stdout.write(String(JSON.parse(s).version))}catch(e){}})'
+  }
+  # Exit 0 when $1 is the same as or newer than $2 (semver; a prerelease is older than its release).
+  not_older() {
+    node -e 'const p=(v)=>{const i=v.indexOf("-");return{n:(i<0?v:v.slice(0,i)).split(".").map(Number),pre:i<0?"":v.slice(i+1)};};
+      const [a,b]=process.argv.slice(1).map(p);
+      for(let i=0;i<3;i+=1){if(a.n[i]!==b.n[i])process.exit(a.n[i]>b.n[i]?0:1);}
+      if(!a.pre||!b.pre)process.exit(!a.pre?0:1);
+      process.exit(a.pre>=b.pre?0:1);' "$1" "$2"
+  }
+  LEASES=()
+  REFSPECS=()
+  for ref in "${ALIAS_REFS[@]}"; do
+    expected=$(remote_oid "$ref")
+    if [[ "$expected" == "$ARTIFACT" ]]; then
+      continue
+    fi
+    if [[ -n "$expected" ]]; then
+      # Never move an alias back to an older release.
+      git fetch --quiet --no-tags origin "$ref" || fail "Cannot fetch $ref"
+      [[ "$(git rev-parse FETCH_HEAD)" == "$expected" ]] || fail "$ref moved while promoting"
+      current=$(version_at "$expected")
+      [[ -n "$current" ]] || fail "Cannot tell which version ${ref#refs/heads/} names"
+      not_older "$VERSION" "$current" \
+        || fail "${ref#refs/heads/} names $current, which is newer than $VERSION: refusing to move it back"
+    fi
+    LEASES+=("--force-with-lease=$ref:$expected")
+    REFSPECS+=("$ARTIFACT:$ref")
+  done
+  if (( ${#REFSPECS[@]} == 0 )); then
+    printf 'Aliases already at %s for %s\n' "$ARTIFACT" "$VERSION"
+    exit 0
+  fi
+  git push --atomic "${LEASES[@]}" origin "${REFSPECS[@]}"
+  printf 'Promoted %s (%s):\n' "$VERSION" "$ARTIFACT"
+  printf '  %s\n' "${REFSPECS[@]#*:}"
+  exit 0
+fi
+
+if [[ "$EXACT" == true ]]; then
+  # Publish only the exact branch; --promote moves the aliases later.
+  REFS=("$EXACT_REF")
+fi
 
 if [[ "$CHECK" == true ]]; then
   # Pre-publish check (semantic-release verifyRelease, before npm and GitHub publish):

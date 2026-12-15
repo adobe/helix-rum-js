@@ -353,3 +353,110 @@ test('a manifest with a missing, edited or stale source commit fails before any 
   write();
   assert.equal(publish().status, 0);
 });
+
+// A stable release as the release job publishes it: built manifest, then --exact --push.
+function publishExact(f, version) {
+  f.generate(version);
+  const write = f.run('node', ['release-manifest.mjs', 'write']);
+  assert.equal(write.status, 0, write.stderr);
+  return f.publish(version, true, ['--manifest', 'release-manifest.json', 'package.json', '--exact']);
+}
+const promote = (f, version, ...extra) => f.run('/bin/bash', ['tagger.sh', version, '--promote', ...extra]);
+
+test('--exact publishes only the exact branch; the aliases keep the previous release', (t) => {
+  const f = fixture(t);
+  f.generate('2.3.4');
+  assert.equal(f.publish('2.3.4', true).status, 0);
+  const previous = f.remoteGit('rev-parse', 'release-2-x');
+  const result = publishExact(f, '2.3.5');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^ {2}refs\/heads\/release-2-3-5$/m);
+  assert.doesNotMatch(result.stdout, /release-2-3-x|release-2-x/);
+  assert.equal(f.remoteGit('rev-parse', 'release-2-x'), previous);
+  assert.equal(f.remoteGit('rev-parse', 'release-2-3-x'), previous);
+  assert.equal(f.remoteGit('rev-parse', 'release-2-3-5^'), f.source);
+});
+
+test('--promote moves the aliases to the exact branch, once', (t) => {
+  const f = fixture(t);
+  assert.equal(publishExact(f, '2.3.4').status, 0);
+  assert.notEqual(f.run(realGit, ['--git-dir', f.remote, 'rev-parse', '--verify', '-q', 'release-2-x']).status, 0);
+  const result = promote(f, '2.3.4');
+  assert.equal(result.status, 0, result.stderr);
+  const artifact = f.remoteGit('rev-parse', 'release-2-3-4');
+  assert.equal(f.remoteGit('rev-parse', 'release-2-3-x'), artifact);
+  assert.equal(f.remoteGit('rev-parse', 'release-2-x'), artifact);
+  assert.match(result.stdout, /Promoted 2\.3\.4/);
+  const again = promote(f, '2.3.4');
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /Aliases already at/);
+  // A later release moves them on, leaving the earlier exact branch alone.
+  assert.equal(publishExact(f, '2.4.0').status, 0);
+  assert.equal(f.remoteGit('rev-parse', 'release-2-x'), artifact);
+  assert.equal(promote(f, '2.4.0').status, 0);
+  const next = f.remoteGit('rev-parse', 'release-2-4-0');
+  assert.equal(f.remoteGit('rev-parse', 'release-2-x'), next);
+  assert.equal(f.remoteGit('rev-parse', 'release-2-4-x'), next);
+  assert.equal(f.remoteGit('rev-parse', 'release-2-3-x'), artifact);
+  assert.equal(f.remoteGit('rev-parse', 'release-2-3-4'), artifact);
+});
+
+test('--promote has nothing to do for a prerelease', (t) => {
+  const f = fixture(t);
+  const result = promote(f, '2.4.0-rc.1');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /No aliases to promote/);
+});
+
+test('--promote refuses anything but this version\'s artifact commit from this history', (t) => {
+  const f = fixture(t);
+  const refs = () => f.remoteGit('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads/release-*');
+  // No exact branch yet.
+  let result = promote(f, '2.3.4');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /release-2-3-4 is not on origin/);
+  // A branch that isn't an artifact commit.
+  f.git('push', '-q', 'origin', `${f.source}:refs/heads/release-2-3-6`);
+  result = promote(f, '2.3.6');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /is not the artifact commit for 2\.3\.6/);
+  // An artifact commit without a release manifest (an older tagger).
+  f.generate('2.3.7');
+  assert.equal(f.publish('2.3.7', true, ['dist/client.js', 'package.json', '--exact']).status, 0);
+  result = promote(f, '2.3.7');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /has no release-manifest.json for 2\.3\.7 \(found: none\)/);
+  // Built from a commit that isn't in the history of HEAD.
+  assert.equal(publishExact(f, '2.3.8').status, 0);
+  f.git('checkout', '-q', '--orphan', 'unrelated');
+  f.git('commit', '-q', '-m', 'unrelated history');
+  result = promote(f, '2.3.8');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /was built from .* which is not in the history of HEAD/);
+  const before = refs();
+  ['--push', '--exact', '--check', 'dist/client.js'].forEach((extra) => {
+    const r = promote(f, '2.3.8', extra);
+    assert.notEqual(r.status, 0, extra);
+    assert.match(r.stderr, /--promote takes no files, --manifest, --exact, --check or --push/, extra);
+  });
+  assert.equal(refs(), before);
+  assert.doesNotMatch(before, /release-2-x|release-2-3-x/);
+});
+
+test('--promote never moves an alias back to an older release', (t) => {
+  const f = fixture(t);
+  assert.equal(publishExact(f, '2.3.4').status, 0);
+  assert.equal(publishExact(f, '2.4.0').status, 0);
+  assert.equal(promote(f, '2.4.0').status, 0);
+  const current = f.remoteGit('rev-parse', 'release-2-x');
+  const result = promote(f, '2.3.4');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /release-2-x names 2\.4\.0, which is newer than 2\.3\.4: refusing to move it back/);
+  assert.equal(f.remoteGit('rev-parse', 'release-2-x'), current);
+  // release-2-3-x doesn't exist yet and could be created, but the push is all or nothing.
+  assert.notEqual(f.run(realGit, ['--git-dir', f.remote, 'rev-parse', '--verify', '-q', 'release-2-3-x']).status, 0);
+  // A later patch moves the alias on.
+  assert.equal(publishExact(f, '2.4.1').status, 0);
+  assert.equal(promote(f, '2.4.1').status, 0);
+  assert.equal(f.remoteGit('rev-parse', 'release-2-x'), f.remoteGit('rev-parse', 'release-2-4-1'));
+});

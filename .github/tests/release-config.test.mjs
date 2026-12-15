@@ -66,7 +66,7 @@ test('tagger release-branch pushes use the pinned publisher App token', (t) => {
   ];
   const checkoutToken = 'token: ${{ steps.publisher.outputs.token }}';
   /* eslint-enable no-template-curly-in-string */
-  ['.github/workflows/main.yaml', '.github/workflows/verify-release-auth.yml'].forEach((file) => {
+  ['.github/workflows/main.yaml', '.github/workflows/verify-release-auth.yml', '.github/workflows/promote-release.yml'].forEach((file) => {
     const text = readFileSync(new URL(file, root), 'utf8');
     // Look only at the publishing job, which starts at its release environment.
     const job = text.slice(text.indexOf('environment: release'));
@@ -93,7 +93,7 @@ test('releases publish a manifest of every built file', async (t) => {
   const [, exec] = plugins.find(([name]) => name === '@semantic-release/exec');
   // eslint-disable-next-line no-template-curly-in-string -- semantic-release template syntax.
   assert.ok(exec.publishCmd.startsWith('./tagger.sh ${nextRelease.version} --manifest release-manifest.json '));
-  assert.ok(exec.publishCmd.endsWith(' --push'));
+  assert.ok(exec.publishCmd.endsWith(' --exact --push'), 'the aliases move only after the exact branch is verified');
   // The write-once check runs in verifyRelease, before npm and GitHub publish anything.
   // eslint-disable-next-line no-template-curly-in-string -- semantic-release template syntax.
   assert.equal(exec.verifyReleaseCmd, './tagger.sh ${nextRelease.version} --check');
@@ -123,4 +123,24 @@ test('every release syncs its branches to aem.live and checks what is served', (
   const canary = readFileSync(new URL('.github/workflows/verify-release-auth.yml', root), 'utf8');
   assert.ok(canary.includes(key));
   assert.ok(canary.indexOf('node release-sync.mjs sync "$branch"') > canary.indexOf('./tagger.sh "$version" "$probe" --push'));
+});
+
+test('a published release whose aliases did not move can be promoted from main', (t) => {
+  if (!existsSync(new URL('tagger.sh', root))) {
+    t.skip('no tagger-backed release-* publication in this repository');
+    return;
+  }
+  const text = readFileSync(new URL('.github/workflows/promote-release.yml', root), 'utf8');
+  assert.ok(text.includes('workflow_dispatch:'));
+  assert.ok(text.includes("if: github.ref == 'refs/heads/main'"));
+  assert.ok(text.includes('environment: release'));
+  assert.ok(text.includes('fetch-depth: 0'));
+  /* eslint-disable no-template-curly-in-string -- GitHub workflow syntax. */
+  assert.ok(text.includes('VERSION: ${{ inputs.version }}'));
+  assert.ok(text.includes('AEM_ADMIN_API_KEY: ${{ secrets.AEM_ADMIN_API_KEY }}'));
+  // The input reaches the script only through the environment.
+  const run = text.slice(text.indexOf('run: |'));
+  assert.ok(!run.includes('${{'));
+  /* eslint-enable no-template-curly-in-string */
+  assert.ok(run.includes('node release-sync.mjs promote "$VERSION"'));
 });
