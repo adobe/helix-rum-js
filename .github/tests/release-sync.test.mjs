@@ -507,8 +507,15 @@ test('release: fails before promoting when the collector list cannot be read', a
   for (const [response, message] of [
     [() => new Response('', { status: 404 }), /cannot read .*alias-requests\.json: 404/],
     [() => { throw new TypeError('fetch failed'); }, /cannot read .*alias-requests\.json: fetch failed/],
-    [() => new Response('{"helix-rum-js":["dist/a.js"],"helix-rum-enhancer":["src/index.js"]}'), /alias requests for helix-rum-(js|enhancer) are not an object of spec: files/],
+    [() => new Response('{"helix-rum-js":["dist/a.js"],"helix-rum-enhancer":["src/index.js"]}'), /the alias request list has no object of spec: files for helix-rum-(js|enhancer)/],
     [() => new Response(JSON.stringify({ [site]: { '^2': 'dist/a.js' } })), /alias requests for helix-rum-(js|enhancer) \^2 are not a list of files/],
+    [() => new Response('null'), /the alias request list is not an object of packages/],
+    [() => new Response('[]'), /the alias request list is not an object of packages/],
+    [() => new Response('{}'), /the alias request list has no object of spec: files for helix-rum-(js|enhancer)/],
+    [() => new Response(JSON.stringify({ [site]: null })), /the alias request list has no object of spec: files for/],
+    [() => new Response(JSON.stringify({ [site]: { '^2': null } })), /\^2 are not a list of files/],
+    [() => new Response(JSON.stringify({ [site]: { '^2': [''] } })), /\^2 are not a list of files/],
+    [() => new Response('<html>rate limited</html>'), /cannot read .*alias-requests\.json: not JSON/],
   ]) {
     const w = world(t);
     w.aliasRequestsResponse = response;
@@ -536,7 +543,8 @@ test('missingAliasFiles checks the ^major and ~major.minor specs of this package
   assert.deepEqual(missingAliasFiles(requests, manifest, '2.18.1'), ['^2/dist/c.js']);
   assert.deepEqual(missingAliasFiles(requests, manifest, '2.17.4'), ['^2/dist/c.js', '~2.17/dist/d.js']);
   assert.deepEqual(missingAliasFiles(requests, manifest, '3.0.0'), []);
-  assert.deepEqual(missingAliasFiles({}, manifest, '2.18.1'), []);
+  assert.deepEqual(missingAliasFiles({ 'helix-rum-js': {} }, manifest, '2.18.1'), []);
+  assert.throws(() => missingAliasFiles({}, manifest, '2.18.1'), /no object of spec: files for helix-rum-js/);
   // Own entries only: a file named like an Object.prototype member isn't "served".
   assert.deepEqual(missingAliasFiles({ 'helix-rum-js': { '^2': ['constructor'] } }, manifest, '2.18.1'), ['^2/constructor']);
 });

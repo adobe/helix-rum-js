@@ -99,18 +99,29 @@ export function gitArtifactManifest(branch, commit, cwd) {
   return execFileSync('git', ['show', `${commit}:${DEFAULT_MANIFEST}`], { cwd });
 }
 
+const isPlainObject = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
+
 // The files listed for this package under the specs whose alias this release moves (^major,
-// ~major.minor) that its manifest doesn't have, as spec/file.
+// ~major.minor) that its manifest doesn't have, as spec/file. Fails closed: a list that isn't
+// an object of packages, has no object for this package, or has a spec that isn't a list of
+// file names stops the promotion instead of passing as empty. A spec that isn't listed has
+// no requested files.
 export function missingAliasFiles(requests, manifest, version) {
   const pkg = manifest.package.replace(/^@[^/]+\//, '');
   const [major, minor] = version.split('.');
-  const listed = requests?.[pkg];
-  if (listed !== undefined && (typeof listed !== 'object' || Array.isArray(listed))) {
-    fail(`alias requests for ${pkg} are not an object of spec: files`);
+  if (!isPlainObject(requests)) {
+    fail('the alias request list is not an object of packages');
   }
+  if (!Object.hasOwn(requests, pkg) || !isPlainObject(requests[pkg])) {
+    fail(`the alias request list has no object of spec: files for ${pkg}`);
+  }
+  const listed = requests[pkg];
   return [`^${major}`, `~${major}.${minor}`].flatMap((spec) => {
-    const files = listed?.[spec] ?? [];
-    if (!Array.isArray(files) || files.some((f) => typeof f !== 'string')) {
+    if (!Object.hasOwn(listed, spec)) {
+      return [];
+    }
+    const files = listed[spec];
+    if (!Array.isArray(files) || files.some((f) => typeof f !== 'string' || !f)) {
       fail(`alias requests for ${pkg} ${spec} are not a list of files`);
     }
     return files.filter((file) => !Object.hasOwn(manifest.files, file))
@@ -154,7 +165,12 @@ function withDefaults(deps) {
       if (resp.status !== 200) {
         fail(`cannot read ${ALIAS_REQUESTS_URL}: ${resp.status}`);
       }
-      return resp.json();
+      try {
+        return JSON.parse(await resp.text());
+      } catch (e) {
+        fail(`cannot read ${ALIAS_REQUESTS_URL}: not JSON (${e.message})`);
+      }
+      return undefined;
     },
     now: () => Date.now(),
     pollMs: 2000,
