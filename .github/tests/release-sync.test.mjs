@@ -22,7 +22,8 @@ import process from 'node:process';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  ALIAS_HOSTS, HOSTS, checkKey, promoteRelease, releaseBranches, siteFor, syncBranches, syncRelease,
+  ALIAS_HOSTS, ALIAS_REQUESTS_URL, HOSTS, checkKey, missingAliasFiles, promoteRelease,
+  releaseBranches, siteFor, syncBranches, syncRelease,
 } from '../../release-sync.mjs';
 
 const root = new URL('../../', import.meta.url);
@@ -111,6 +112,10 @@ function world(t, { version = '2.18.1', commit = COMMIT } = {}) {
     w.calls.push({
       url, method, auth, at: w.now,
     });
+    if (url === ALIAS_REQUESTS_URL) {
+      w.aliasRequestReads += 1;
+      return w.aliasRequestsResponse();
+    }
     if (u.host !== 'admin.hlx.page') {
       const [, branch, s, owner, host] = /^([^.]+)--([^.]+)--([^.]+)\.(.+)$/.exec(u.host);
       assert.equal(`${s} ${owner}`, `${site} adobe`);
@@ -175,6 +180,10 @@ function world(t, { version = '2.18.1', commit = COMMIT } = {}) {
   };
   w.promotions = [];
   w.artifactReads = [];
+  // The collector's list: this package's ^2 loaders request dist/a.js.
+  w.aliasRequests = { [site]: { '^2': ['dist/a.js'] }, other: { '^2': ['dist/not-ours.js'] } };
+  w.aliasRequestReads = 0;
+  w.aliasRequestsResponse = () => new Response(JSON.stringify(w.aliasRequests));
   w.posts = () => w.calls.filter((c) => c.method === 'POST').map((c) => c.url.split('/')[6]);
   w.assertNoLeak = (error) => {
     assert.ok(!JSON.stringify(w.logs).includes(KEY), 'key in logs');
@@ -478,4 +487,56 @@ test('promote: finishes a published release from its exact branch, without a bui
   other.deps.artifactManifest = async () => Buffer.from('not json');
   await assert.rejects(promoteRelease({ version: '2.18.1', cwd: other.cwd, key: KEY }, other.deps), /is not JSON/);
   assert.deepEqual(other.promotions, []);
+});
+
+test('release: the aliases stay put when the release lacks a file loaders request through them', async (t) => {
+  const w = world(t);
+  w.aliasRequests[site]['^2'].push('dist/removed.js');
+  w.aliasRequests[site]['~2.18'] = ['dist/a.js', 'dist/gone.js'];
+  const error = await syncRelease({ version: '2.18.1', cwd: w.cwd, key: KEY }, w.deps).catch((e) => e);
+  assert.match(error.message, new RegExp(`${pkgName}@2.18.1 doesn't serve files that loaders request through its aliases: \\^2/dist/removed.js, ~2.18/dist/gone.js\\. The aliases still name the previous release`));
+  assert.match(error.message, /Promote a published release/);
+  assert.deepEqual(w.promotions, []);
+  // The exact branch was still synced and verified first.
+  assert.deepEqual(w.posts(), ['release-2-18-1']);
+  assert.equal(w.aliasRequestReads, 1);
+  w.assertNoLeak(error);
+});
+
+test('release: fails before promoting when the collector list cannot be read', async (t) => {
+  for (const [response, message] of [
+    [() => new Response('', { status: 404 }), /cannot read .*alias-requests\.json: 404/],
+    [() => { throw new TypeError('fetch failed'); }, /cannot read .*alias-requests\.json: fetch failed/],
+    [() => new Response('{"helix-rum-js":["dist/a.js"],"helix-rum-enhancer":["src/index.js"]}'), /alias requests for helix-rum-(js|enhancer) are not an object of spec: files/],
+    [() => new Response(JSON.stringify({ [site]: { '^2': 'dist/a.js' } })), /alias requests for helix-rum-(js|enhancer) \^2 are not a list of files/],
+  ]) {
+    const w = world(t);
+    w.aliasRequestsResponse = response;
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(syncRelease({ version: '2.18.1', cwd: w.cwd, key: KEY }, w.deps), message);
+    assert.deepEqual(w.promotions, []);
+  }
+});
+
+test('release: a prerelease has no aliases, so the list is not read', async (t) => {
+  const w = world(t, { version: '2.19.0-rc.1' });
+  w.aliasRequests[site]['^2'].push('dist/removed.js');
+  await syncRelease({ version: '2.19.0-rc.1', cwd: w.cwd, key: KEY }, w.deps);
+  assert.equal(w.aliasRequestReads, 0);
+});
+
+test('missingAliasFiles checks the ^major and ~major.minor specs of this package only', () => {
+  const manifest = { package: '@adobe/helix-rum-js', files: { 'dist/a.js': {}, 'dist/b.js': {} } };
+  const requests = {
+    'helix-rum-js': {
+      '^2': ['dist/a.js', 'dist/c.js'], '^1': ['src/index.js'], '~2.18': ['dist/b.js'], '~2.17': ['dist/d.js'],
+    },
+    'helix-rum-enhancer': { '^2': ['src/index.js'] },
+  };
+  assert.deepEqual(missingAliasFiles(requests, manifest, '2.18.1'), ['^2/dist/c.js']);
+  assert.deepEqual(missingAliasFiles(requests, manifest, '2.17.4'), ['^2/dist/c.js', '~2.17/dist/d.js']);
+  assert.deepEqual(missingAliasFiles(requests, manifest, '3.0.0'), []);
+  assert.deepEqual(missingAliasFiles({}, manifest, '2.18.1'), []);
+  // Own entries only: a file named like an Object.prototype member isn't "served".
+  assert.deepEqual(missingAliasFiles({ 'helix-rum-js': { '^2': ['constructor'] } }, manifest, '2.18.1'), ['^2/constructor']);
 });

@@ -47,6 +47,9 @@ export const HOSTS = ['aem.live', 'aem-fastly.live', 'aem-cloudflare.live'];
 // 5-day-old manifest after a full sync and a cache purge). New exact branches aren't cached
 // there yet, so they are checked on all hosts; moved aliases only where the purge works.
 export const ALIAS_HOSTS = ['aem.live', 'aem-fastly.live'];
+// The files loaders request through each alias, from the collector's logs (the collector's
+// coverage check replays the same list). An alias isn't moved to a release that lacks one.
+export const ALIAS_REQUESTS_URL = 'https://raw.githubusercontent.com/adobe/helix-rum-collector/main/tools/alias-requests.json';
 const RETRY_STATUS = new Set([0, 409, 429, 500, 502, 503, 504]);
 const BRANCH = /^[0-9A-Za-z][0-9A-Za-z-]*$/;
 // Same versions and branch names as tagger.sh.
@@ -96,6 +99,25 @@ export function gitArtifactManifest(branch, commit, cwd) {
   return execFileSync('git', ['show', `${commit}:${DEFAULT_MANIFEST}`], { cwd });
 }
 
+// The files listed for this package under the specs whose alias this release moves (^major,
+// ~major.minor) that its manifest doesn't have, as spec/file.
+export function missingAliasFiles(requests, manifest, version) {
+  const pkg = manifest.package.replace(/^@[^/]+\//, '');
+  const [major, minor] = version.split('.');
+  const listed = requests?.[pkg];
+  if (listed !== undefined && (typeof listed !== 'object' || Array.isArray(listed))) {
+    fail(`alias requests for ${pkg} are not an object of spec: files`);
+  }
+  return [`^${major}`, `~${major}.${minor}`].flatMap((spec) => {
+    const files = listed?.[spec] ?? [];
+    if (!Array.isArray(files) || files.some((f) => typeof f !== 'string')) {
+      fail(`alias requests for ${pkg} ${spec} are not a list of files`);
+    }
+    return files.filter((file) => !Object.hasOwn(manifest.files, file))
+      .map((file) => `${spec}/${file}`);
+  });
+}
+
 function parseManifest(bytes) {
   let manifest;
   try {
@@ -121,6 +143,19 @@ function withDefaults(deps) {
       cwd, stdio: ['ignore', 2, 2],
     }),
     artifactManifest: gitArtifactManifest,
+    aliasRequests: async (d) => {
+      let resp;
+      try {
+        const signal = AbortSignal.timeout(d.requestTimeoutMs);
+        resp = await d.fetch(ALIAS_REQUESTS_URL, { signal });
+      } catch (e) {
+        fail(`cannot read ${ALIAS_REQUESTS_URL}: ${e.message}`);
+      }
+      if (resp.status !== 200) {
+        fail(`cannot read ${ALIAS_REQUESTS_URL}: ${resp.status}`);
+      }
+      return resp.json();
+    },
     now: () => Date.now(),
     pollMs: 2000,
     syncTimeoutMs: 5 * 60 * 1000,
@@ -462,6 +497,12 @@ export async function syncRelease({
   if (!aliases.length) {
     d.log(`Verified ${manifest.package}@${version}: ${exact} serves all ${Object.keys(manifest.files).length} files on ${HOSTS.join(', ')}`);
     return;
+  }
+
+  // Loaders that request a file through an alias would get a 404 once it names this release.
+  const missing = missingAliasFiles(await d.aliasRequests(d), manifest, version);
+  if (missing.length) {
+    fail(`${manifest.package}@${version} doesn't serve files that loaders request through its aliases: ${missing.join(', ')}. The aliases still name the previous release. Release the files again, or drop them from the collector's tools/alias-requests.json first, then run "Promote a published release".`);
   }
 
   // The exact branch is served: now move the aliases to it, then sync and check them.
