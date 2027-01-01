@@ -41,17 +41,18 @@ So a release publishes in two steps. semantic-release's publish step first runs 
    - If the push's job never shows up, the script logs a warning: a later one could still overwrite the sync. The collector's scheduled coverage check would catch that.
    - The full sync must have synced the pushed commit, with no failed resources.
 2. Fail unless aem.live, aem-fastly.live and aem-cloudflare.live, the collector's three backends, serve the exact branch's `release-manifest.json` byte for byte and every file it lists with its SHA-384 and size. This retries for about a minute while the purge reaches every edge.
-3. Only then run `tagger.sh <version> --promote`, which points the aliases at the exact branch's artifact commit, in one atomic push with leases. It refuses anything but this version's artifact commit built from `main`'s history, and never moves an alias back to an older release.
-4. Sync the aliases the same way, and fail unless aem.live and aem-fastly.live serve the new manifest for them.
+3. Fail, leaving the aliases on the previous release, if the release lacks a file that loaders request through them. The list is the collector's `tools/alias-requests.json` (from its logs; read from `main`): the files listed for this package under `^<major>` and `~<major>.<minor>` must all be in the release manifest. To drop such a file, remove it from that list first, or keep serving it from the collector.
+4. Only then run `tagger.sh <version> --promote`, which points the aliases at the exact branch's artifact commit, in one atomic push with leases. It refuses anything but this version's artifact commit built from `main`'s history, and never moves an alias back to an older release.
+5. Sync the aliases the same way, and fail unless aem.live and aem-fastly.live serve the new manifest for them.
 
-Until step 3, an alias names a release that aem.live already serves, so the collector never resolves `^2` to a version whose branch isn't served yet, and no CDN caches a missing or stale exact branch for it.
+Until step 4, an alias names a release that aem.live already serves, so the collector never resolves `^2` to a version whose branch isn't served yet, and no CDN caches a missing or stale exact branch for it.
 
 Code Sync doesn't purge aem-cloudflare.live: on 2 December 2026, `release-2-x` there still served the 26 November manifest after a full sync and a cache purge. A stale alias there is only a warning. The collector's Cloudflare backend then keeps resolving the alias to the release it has cached, which is still served verified.
 
 A failure fails the release after npm and the GitHub release are published; semantic-release reports it in Slack and in a GitHub issue. Rerunning the job won't help, because the version is already released.
 
-- **Failed before step 3** (the exact branch wasn't served in time): the aliases still name the previous release, which the collector keeps serving. Once aem.live serves the exact branch, run **Promote a published release** (`promote-release.yml`, manual, `main` only, `release` environment) with the version. It runs steps 1 to 4 with the manifest from the exact branch; it's safe to run again.
-- **Failed after step 3** (an alias wasn't served in time): run the same workflow, or a full sync of the branch it names (`AEM_ADMIN_API_KEY=... node release-sync.mjs sync <branch>`, or the `POST` above with an admin login).
+- **Failed before step 4** (the exact branch wasn't served in time, or a requested file is missing): the aliases still name the previous release, which the collector keeps serving. Once aem.live serves the exact branch, run **Promote a published release** (`promote-release.yml`, manual, `main` only, `release` environment) with the version. It runs steps 1 to 5 with the manifest from the exact branch; it's safe to run again.
+- **Failed after step 4** (an alias wasn't served in time): run the same workflow, or a full sync of the branch it names (`AEM_ADMIN_API_KEY=... node release-sync.mjs sync <branch>`, or the `POST` above with an admin login).
 
 Then check with the collector's `npm run verify-package-coverage`.
 
