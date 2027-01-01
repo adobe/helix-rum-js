@@ -10,7 +10,7 @@
  * governing permissions and limitations under the License.
  */
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import { test } from 'node:test';
@@ -57,7 +57,17 @@ test('tagger release-branch pushes use the pinned publisher App token', (t) => {
     t.skip('no tagger-backed release-* publication in this repository');
     return;
   }
-  const action = 'actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510';
+  // Renovate bumps this pin, so require a full commit SHA that is the same in every
+  // workflow instead of naming one SHA here.
+  const workflows = new URL('.github/workflows/', root);
+  const pins = readdirSync(workflows).filter((name) => /\.ya?ml$/.test(name)).flatMap((name) => [
+    ...readFileSync(new URL(name, workflows), 'utf8')
+      .matchAll(/uses:\s*['"]?actions\/create-github-app-token@([^\s'"#]+)/g),
+  ].map(([, ref]) => ref));
+  assert.ok(pins.length > 0, 'no workflow uses actions/create-github-app-token');
+  pins.forEach((ref) => assert.match(ref, /^[0-9a-f]{40}$/, `create-github-app-token@${ref} is not a full commit SHA`));
+  assert.equal(new Set(pins).size, 1, `create-github-app-token pins differ: ${[...new Set(pins)].join(', ')}`);
+  const action = `actions/create-github-app-token@${pins[0]}`;
   /* eslint-disable no-template-curly-in-string -- GitHub workflow syntax, not JavaScript. */
   const inputs = [
     'client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}',
