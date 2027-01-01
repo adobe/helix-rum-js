@@ -525,6 +525,43 @@ test('release: fails before promoting when the collector list cannot be read', a
   }
 });
 
+test('release: retries the collector list after a passing failure, then promotes', async (t) => {
+  for (const failure of [
+    () => new Response('', { status: 429 }),
+    () => new Response('', { status: 503 }),
+    () => { throw new TypeError('fetch failed'); },
+  ]) {
+    const w = world(t);
+    const list = w.aliasRequestsResponse;
+    w.aliasRequestsResponse = () => (w.aliasRequestReads === 1 ? failure() : list());
+    // eslint-disable-next-line no-await-in-loop
+    await syncRelease({ version: '2.18.1', cwd: w.cwd, key: KEY }, w.deps);
+    assert.equal(w.aliasRequestReads, 2);
+    assert.equal(w.promotions.length, 1);
+  }
+});
+
+test('release: a collector list that keeps failing stops the promotion within a minute', async (t) => {
+  for (const [response, reads, message] of [
+    [() => new Response('', { status: 429 }), 6, /cannot read .*alias-requests\.json: 429/],
+    [() => { throw new TypeError('fetch failed'); }, 6, /cannot read .*alias-requests\.json: fetch failed/],
+    [() => new Response('', { status: 404 }), 1, /cannot read .*alias-requests\.json: 404/],
+    [() => new Response('<html></html>'), 1, /not JSON/],
+  ]) {
+    const w = world(t);
+    w.aliasRequestsResponse = response;
+    // eslint-disable-next-line no-await-in-loop
+    const error = await syncRelease({ version: '2.18.1', cwd: w.cwd, key: KEY }, w.deps)
+      .catch((e) => e);
+    assert.match(error.message, message);
+    const times = w.calls.filter((c) => c.url === ALIAS_REQUESTS_URL).map((c) => c.at);
+    assert.equal(times.length, reads);
+    assert.ok(times.at(-1) - times[0] < 60 * 1000);
+    assert.deepEqual(w.promotions, []);
+    w.assertNoLeak(error);
+  }
+});
+
 test('release: a prerelease has no aliases, so the list is not read', async (t) => {
   const w = world(t, { version: '2.19.0-rc.1' });
   w.aliasRequests[site]['^2'].push('dist/removed.js');

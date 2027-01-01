@@ -142,6 +142,37 @@ function parseManifest(bytes) {
   return manifest;
 }
 
+async function fetchBytes(d, url) {
+  try {
+    const resp = await d.fetch(url, { signal: AbortSignal.timeout(d.requestTimeoutMs) });
+    return { status: resp.status, bytes: Buffer.from(await resp.arrayBuffer()) };
+  } catch (e) {
+    return { status: 0, error: e.message };
+  }
+}
+
+// The collector's alias request list. Retries a passing failure for about a minute; any other
+// status, or a list that isn't JSON, fails at once.
+async function readAliasRequests(d) {
+  const deadline = d.now() + d.aliasListWaitMs;
+  let resp = await fetchBytes(d, ALIAS_REQUESTS_URL);
+  while (RETRY_STATUS.has(resp.status) && d.now() + d.aliasListDelayMs < deadline) {
+    d.log(`Waiting for ${ALIAS_REQUESTS_URL}: ${resp.status || resp.error}`);
+    // eslint-disable-next-line no-await-in-loop -- retries are sequential by design
+    await d.sleep(d.aliasListDelayMs);
+    // eslint-disable-next-line no-await-in-loop -- retries are sequential by design
+    resp = await fetchBytes(d, ALIAS_REQUESTS_URL);
+  }
+  if (resp.status !== 200) {
+    fail(`cannot read ${ALIAS_REQUESTS_URL}: ${resp.status || resp.error}`);
+  }
+  try {
+    return JSON.parse(resp.bytes.toString('utf8'));
+  } catch (e) {
+    return fail(`cannot read ${ALIAS_REQUESTS_URL}: not JSON (${e.message})`);
+  }
+}
+
 function withDefaults(deps) {
   return {
     fetch: globalThis.fetch,
@@ -154,24 +185,7 @@ function withDefaults(deps) {
       cwd, stdio: ['ignore', 2, 2],
     }),
     artifactManifest: gitArtifactManifest,
-    aliasRequests: async (d) => {
-      let resp;
-      try {
-        const signal = AbortSignal.timeout(d.requestTimeoutMs);
-        resp = await d.fetch(ALIAS_REQUESTS_URL, { signal });
-      } catch (e) {
-        fail(`cannot read ${ALIAS_REQUESTS_URL}: ${e.message}`);
-      }
-      if (resp.status !== 200) {
-        fail(`cannot read ${ALIAS_REQUESTS_URL}: ${resp.status}`);
-      }
-      try {
-        return JSON.parse(await resp.text());
-      } catch (e) {
-        fail(`cannot read ${ALIAS_REQUESTS_URL}: not JSON (${e.message})`);
-      }
-      return undefined;
-    },
+    aliasRequests: readAliasRequests,
     now: () => Date.now(),
     pollMs: 2000,
     syncTimeoutMs: 5 * 60 * 1000,
@@ -182,6 +196,9 @@ function withDefaults(deps) {
     verifyAttempts: 12,
     verifyDelayMs: 5000,
     requestTimeoutMs: 30 * 1000,
+    // Retries of the collector's alias request list: npm has the release by then.
+    aliasListWaitMs: 60 * 1000,
+    aliasListDelayMs: 10 * 1000,
     ...deps,
   };
 }
@@ -411,15 +428,6 @@ export function servedUrl({
   owner, site, branch, host,
 }, path) {
   return `https://${branch}--${site}--${owner}.${host}/${path}`;
-}
-
-async function fetchBytes(d, url) {
-  try {
-    const resp = await d.fetch(url, { signal: AbortSignal.timeout(d.requestTimeoutMs) });
-    return { status: resp.status, bytes: Buffer.from(await resp.arrayBuffer()) };
-  } catch (e) {
-    return { status: 0, error: e.message };
-  }
 }
 
 function describeManifest(bytes) {
