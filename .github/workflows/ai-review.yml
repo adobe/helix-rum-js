@@ -9,7 +9,7 @@ concurrency:
 
 jobs:
   ai-review:
-    uses: adobe/helix-shared-workflows/.github/workflows/ai-review.yml@4173f461b35d06170b137da6765ee9745589ddcf # v1.3.1
+    uses: adobe/helix-shared-workflows/.github/workflows/ai-review.yml@564fd52a4f57049820f6e5159ae8bbf1f7913755 # v1.4.0
     secrets:
       AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
     permissions:
